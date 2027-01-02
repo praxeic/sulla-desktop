@@ -161,12 +161,11 @@ export class MemoryWriterInboxRepository {
   }
 
   /**
-   * Hand claimed threads back unreviewed because the writer itself is failing
-   * (its model runs fail, whatever the thread), eligible again after delayMs.
-   * Not the thread's failure and not a no-material postpone: the claim's
-   * attempt is given back and postpone_count is untouched, so an outage never
-   * parks a thread (acks it unreviewed) or speeds up its no-material
-   * abandonment. Same generation guard as postpone().
+   * Hand claimed threads back unreviewed after delayMs without charging a
+   * failure attempt or no-material postpone. Used for writer outages and
+   * voluntary fair-slice yields. The claim's attempt is given back and
+   * postpone_count is untouched, so neither path can park a thread or speed
+   * up its no-material abandonment. Same generation guard as postpone().
    */
   async returnUncounted(batchId: string, threadIds: readonly string[], delayMs: number): Promise<number> {
     if (!threadIds.length) return 0;
@@ -176,6 +175,15 @@ export class MemoryWriterInboxRepository {
         not_before     = now() + ($3::int * interval '1 millisecond')
       WHERE claimed_batch_id = $1 AND thread_id = ANY($2::text[]) AND notify_generation = claimed_generation
       RETURNING thread_id`, [batchId, [...threadIds], Math.max(1, Math.floor(delayMs))]);
+
+    return rows.length;
+  }
+
+  /** Extend the lease for every row still owned by an active batch. */
+  async renewLease(batchId: string): Promise<number> {
+    const rows = await this.database.query<any>(`UPDATE memory_writer_inbox SET claimed_at = now()
+      WHERE claimed_batch_id = $1
+      RETURNING thread_id`, [batchId]);
 
     return rows.length;
   }

@@ -98,6 +98,10 @@ class InMemoryInboxRepository {
     return released;
   }
 
+  async renewLease(batchId: string) {
+    return [...this.rows.values()].filter(row => row.batchId === batchId).length;
+  }
+
   /** The deferral window has passed. */
   undefer(): void {
     for (const row of this.rows.values()) row.deferred = false;

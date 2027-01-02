@@ -97,7 +97,7 @@ export class NodeInboxInterval implements InboxIntervalPort {
  */
 export class MemoryWriterInboxService {
   private readonly options: MemoryWriterInboxOptions;
-  private readonly outstanding = new Map<string, { domain: MemoryDomain; size: number; at: number }>();
+  private readonly outstanding = new Map<string, { domain: MemoryDomain; size: number; at: number; claimedAt: number }>();
   private readonly lastClaims = new Map<MemoryDomain, InboxBatchRecord>();
   private readonly lastAcks = new Map<MemoryDomain, InboxBatchRecord & InboxAckOutcome>();
   private startPromise: Promise<void> | null = null;
@@ -160,7 +160,7 @@ export class MemoryWriterInboxService {
     }
 
     const claimedAt = this.now();
-    this.outstanding.set(batchId, { domain: lane, size: threads.length, at: claimedAt });
+    this.outstanding.set(batchId, { domain: lane, size: threads.length, at: claimedAt, claimedAt });
     this.lastClaims.set(lane, { batchId, size: threads.length, at: claimedAt });
     const oldest = threads.reduce((min, thread) => Math.min(min, thread.firstNotifiedAt.getTime()), Number.POSITIVE_INFINITY);
     this.log('claim', {
@@ -245,10 +245,9 @@ export class MemoryWriterInboxService {
   }
 
   /**
-   * Hand threads back unreviewed while the writer itself is failing (an
-   * outage, not the threads' fault), eligible again after delayMs. Their
-   * attempts and no-material postpone counts are not used up, so an outage
-   * never parks a thread unreviewed.
+   * Hand threads back unreviewed after delayMs without charging a failure
+   * attempt or no-material postpone. Used for writer outages and voluntary
+   * fair-slice yields, neither of which should park a thread unreviewed.
    */
   async returnUncounted(batchId: string, threadIds: readonly string[], delayMs: number): Promise<number> {
     if (!threadIds.length) return 0;
@@ -258,6 +257,16 @@ export class MemoryWriterInboxService {
     if (batch && released) this.wakeHub.wakeLater(batch.domain, 'deferred', delayMs + MemoryWriterInboxService.WAKE_SLACK_MS);
 
     return released;
+  }
+
+  /** Refresh the lease for an active batch; returns the number of claimed rows updated. */
+  async renewLease(batchId: string): Promise<number> {
+    const renewed = await this.repository.renewLease(batchId);
+    const batch = this.outstanding.get(batchId);
+    if (renewed > 0 && batch) batch.claimedAt = this.now();
+    this.log('renew_lease', { domain: batch?.domain ?? null, batchId, renewed });
+
+    return renewed;
   }
 
   /**

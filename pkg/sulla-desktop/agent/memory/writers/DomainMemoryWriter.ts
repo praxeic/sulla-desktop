@@ -28,6 +28,10 @@ import type {
 export interface DomainMemoryWriterOptions {
   /** Most messages reviewed in one model run; a longer backlog is reviewed in several ranges. */
   maxMessagesPerRange: number;
+  /** Maximum consecutive ranges one thread may consume from a batch; 0 disables the slice cap. */
+  maxRangesPerThread: number;
+  /** Delay before a thread yielded by the range cap is offered again. */
+  moreWorkDelayMs: number;
   /** First retry delay after a failed batch; doubles up to maxBackoffMs. */
   backoffMs: number;
   maxBackoffMs: number;
@@ -45,6 +49,8 @@ export interface DomainMemoryWriterOptions {
 
 export const DEFAULT_DOMAIN_MEMORY_WRITER_OPTIONS: Readonly<DomainMemoryWriterOptions> = Object.freeze({
   maxMessagesPerRange: 200,
+  maxRangesPerThread: 10,
+  moreWorkDelayMs:     1_000,
   backoffMs:           30_000,
   maxBackoffMs:        10 * 60_000,
   backoffJitterRatio:  0,
@@ -57,12 +63,14 @@ export const DEFAULT_DOMAIN_MEMORY_WRITER_OPTIONS: Readonly<DomainMemoryWriterOp
 /**
  * What reviewing one thread found:
  * - reviewed: at least one range was read past the bookmark (and reviewed or bookmarked as empty text).
+ * - more_work: a bounded slice was reviewed and more material remains for a later batch.
  * - caught_up: the thread has material, all of it already under a bookmark set by an earlier review.
  * - no_material: nothing readable at all yet (no source, or sources with no rows past a zero bookmark).
  * - not_material: a memory-writer thread, never reviewed by design.
  * - disabled: the writer enabled gate turned off mid-thread before completion.
+ * - stopped: the writer was stopped mid-thread and its claim must be handed back.
  */
-export type ThreadReviewKind = 'reviewed' | 'caught_up' | 'no_material' | 'not_material' | 'disabled';
+export type ThreadReviewKind = 'reviewed' | 'more_work' | 'caught_up' | 'no_material' | 'not_material' | 'disabled' | 'stopped';
 
 export interface ThreadReviewOutcome {
   kind: ThreadReviewKind;
@@ -106,8 +114,10 @@ export interface DomainMemoryWriterStats {
  * last pickup, duplicates merged). For each thread it reads the persisted
  * messages past this domain's bookmark, one range at a time, hands the range
  * to its stateful model session as material, and advances the bookmark only
- * after that run committed its writes. Then it acks the batch. Tab threads
- * are read from conversation_messages; job threads (sub-agent, manager,
+ * after that run committed its writes. A thread is sliced after a bounded
+ * number of ranges and returned uncounted so its batch siblings get a turn.
+ * Then it acks the batch. Tab threads are read from conversation_messages;
+ * job threads (sub-agent, manager,
  * worker) from their transcript in agent_transcript_messages. A thread whose
  * material was all reviewed earlier is deferred once (new messages may not be
  * persisted yet) and then acked. A thread with no readable material at all,
@@ -262,6 +272,7 @@ export class DomainMemoryWriter {
       const handBack: string[] = [];
       const postponed = new Map<number, string[]>();
       let reviewedThreads = 0;
+      let yieldedThreads = 0;
       let caughtUp = 0;
       let awaiting = 0;
       let abandoned = 0;
@@ -274,6 +285,7 @@ export class DomainMemoryWriter {
       // attempts or parks threads. Thread-scoped failures still consume an
       // attempt so a poison thread parks once its attempts are used.
       const returnUncounted: string[] = [];
+      const moreWork: string[] = [];
       for (const thread of batch.threads) {
         if (this.stopped) {
           handBack.push(thread.threadId);
@@ -296,13 +308,23 @@ export class DomainMemoryWriter {
           continue;
         }
         try {
-          const review = await this.reviewThread(thread.threadId);
-          if (review.kind === 'disabled') {
+          const review = await this.reviewThread(thread.threadId, batch.batchId);
+          if (review.kind === 'stopped') {
+            handBack.push(thread.threadId);
+          } else if (review.kind === 'disabled') {
             disabledMidBatch = true;
             this.activeRun?.abort();
             disabledRemaining.push(thread.threadId);
           } else if (review.kind === 'reviewed') reviewedThreads++;
-          else if (review.kind === 'caught_up' && this.inbox.canDefer(thread)) idle.push(thread.threadId);
+          else if (review.kind === 'more_work') {
+            reviewedThreads++;
+            yieldedThreads++;
+            moreWork.push(thread.threadId);
+            this.logger.info(this.event('thread_yielded_more_work', {
+              batchId: batch.batchId, threadId: thread.threadId, ranges: review.ranges,
+              maxRangesPerThread: this.options.maxRangesPerThread,
+            }));
+          } else if (review.kind === 'caught_up' && this.inbox.canDefer(thread)) idle.push(thread.threadId);
           else if (review.kind === 'caught_up') {
             caughtUp++;
             this.counters.caughtUp++;
@@ -372,14 +394,16 @@ export class DomainMemoryWriter {
           batchId: batch.batchId, returnedCount: disabledRemaining.length,
         }));
       }
+      if (moreWork.length) await this.inbox.returnUncounted(batch.batchId, moreWork, this.options.moreWorkDelayMs);
       if (returnUncounted.length) await this.inbox.returnUncounted(batch.batchId, returnUncounted, this.nextBackoffMs());
       if (idle.length) await this.inbox.defer(batch.batchId, idle);
       for (const [delayMs, threadIds] of postponed) await this.inbox.postpone(batch.batchId, threadIds, delayMs);
       const acked = await this.inbox.ack(batch.batchId);
       this.logger.info(this.event('batch_done', {
         batchId: batch.batchId, threads: batch.threads.length, reviewed: reviewedThreads, deferred: idle.length,
-        caughtUp, awaitingMaterial: awaiting, abandonedNoMaterial: abandoned, parked, handedBack: handBack.length,
-        returnedUncounted: returnUncounted.length + disabledRemaining.length, completed: acked.completed, requeued: acked.requeued,
+        yieldedThreads, caughtUp, awaitingMaterial: awaiting, abandonedNoMaterial: abandoned, parked, handedBack: handBack.length,
+        returnedUncounted: returnUncounted.length + disabledRemaining.length + moreWork.length,
+        completed: acked.completed, requeued: acked.requeued,
       }));
       if (firstError !== null) {
         this.fail(batch.batchId, firstError);
@@ -405,7 +429,7 @@ export class DomainMemoryWriter {
    * thread (its conversations, or its transcript for a job thread).
    * Material and bookmark read failures throw WriterMaterialReadError.
    */
-  private async reviewThread(threadId: string): Promise<ThreadReviewOutcome> {
+  private async reviewThread(threadId: string, batchId: string): Promise<ThreadReviewOutcome> {
     if (TurnFinishedMemoryNotifier.isMemoryWriterThread(threadId)) {
       this.logger.info(this.event('thread_not_material', { threadId, reason: 'memory_writer_thread' }));
       return { kind: 'not_material', ranges: 0 };
@@ -414,10 +438,13 @@ export class DomainMemoryWriter {
     let reviewedEarlier = false;
     const conversations = await this.read(threadId, 'sources', () => this.material.conversationsForThread(threadId));
     const empty: Array<{ conversationId: string; source: string; bookmarkSeq: string }> = [];
-    for (const conversation of conversations) {
+    for (const [conversationIndex, conversation] of conversations.entries()) {
+      if (this.stopped) return { kind: 'stopped', ranges };
       for (;;) {
+        if (this.stopped) return { kind: 'stopped', ranges };
         const bookmarkSeq = await this.read(threadId, 'bookmark', () => this.bookmarks.lastReviewedSeq(this.domain, conversation.conversationId));
         const messages = await this.read(threadId, 'messages', () => this.material.messagesAfter(conversation.conversationId, bookmarkSeq, this.options.maxMessagesPerRange));
+        if (this.stopped) return { kind: 'stopped', ranges };
         if (!messages.length) {
           if (bookmarkSeq !== '0') reviewedEarlier = true;
           if (!ranges) empty.push({ conversationId: conversation.conversationId, source: conversation.source ?? 'conversation', bookmarkSeq });
@@ -432,10 +459,12 @@ export class DomainMemoryWriter {
         const toSeq = page[page.length - 1].seq;
 
         if (fitted.formatted !== null) {
-          if (!this.stopped && !(await this.gate.isEnabled())) {
+          if (this.stopped) return { kind: 'stopped', ranges };
+          if (!(await this.gate.isEnabled())) {
             this.activeRun?.abort();
             return { kind: 'disabled', ranges };
           }
+          if (this.stopped) return { kind: 'stopped', ranges };
           const writeCursor = this.writes.cursor();
           const result = await this.runModel(fitted.formatted);
           if (!result.completed) throw new Error(`${ DomainMemoryWriter.OWN_ERROR_PREFIX } ${ this.domain } ended without a reply`);
@@ -448,11 +477,26 @@ export class DomainMemoryWriter {
         }
         ranges++;
         this.counters.ranges++;
+        try {
+          const renewed = await this.inbox.renewLease?.(batchId);
+          if (renewed === 0) {
+            this.logger.warn(this.event('batch_lease_renewal_empty', { batchId, threadId }));
+          }
+        } catch (error) {
+          this.logger.warn(this.event('batch_lease_renewal_failed', {
+            batchId, threadId, error: this.errorName(error),
+          }));
+        }
+        if (this.stopped) return { kind: 'stopped', ranges };
         // Only stop paging when every fetched row was consumed AND the fetch
         // itself returned fewer rows than maxMessagesPerRange. If fitPrefix
         // split a large range for byte safety, keep paging from the new bookmark.
         const consumedAllFetched = page.length >= messages.length;
-        if (consumedAllFetched && messages.length < this.options.maxMessagesPerRange) break;
+        const moreMessagesInConversation = !(consumedAllFetched && messages.length < this.options.maxMessagesPerRange);
+        const moreConversations = conversationIndex + 1 < conversations.length;
+        if (this.options.maxRangesPerThread > 0 && ranges >= this.options.maxRangesPerThread &&
+          (moreMessagesInConversation || moreConversations)) return { kind: 'more_work', ranges };
+        if (!moreMessagesInConversation) break;
       }
     }
     if (ranges) return { kind: 'reviewed', ranges };

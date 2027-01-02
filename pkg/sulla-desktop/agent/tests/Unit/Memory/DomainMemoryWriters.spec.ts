@@ -32,6 +32,8 @@ class InMemoryInboxRepository {
     domain: MemoryDomain; threadId: string; notifyCount: number; attempts: number; generation: number;
     claimedGeneration: number | null; batchId: string | null; firstNotifiedAt: Date; lastNotifiedAt: Date; deferred: boolean;
   }>();
+  readonly releasedThreads: { batchId: string; threadIds: string[] }[] = [];
+  readonly returnedUncounted: { batchId: string; threadIds: string[]; delayMs: number }[] = [];
 
   constructor(private readonly now: () => number = Date.now) {}
 
@@ -96,6 +98,28 @@ class InMemoryInboxRepository {
     let released = 0;
     for (const row of this.rows.values()) if (row.batchId === batchId) { row.batchId = null; released++ }
     return released;
+  }
+
+  async releaseThreads(batchId: string, threadIds: readonly string[]) {
+    this.releasedThreads.push({ batchId, threadIds: [...threadIds] });
+    let released = 0;
+    for (const row of this.rows.values()) {
+      if (row.batchId === batchId && threadIds.includes(row.threadId)) { row.batchId = null; released++ }
+    }
+    return released;
+  }
+
+  async returnUncounted(batchId: string, threadIds: readonly string[], delayMs: number) {
+    this.returnedUncounted.push({ batchId, threadIds: [...threadIds], delayMs });
+    let released = 0;
+    for (const row of this.rows.values()) {
+      if (row.batchId === batchId && threadIds.includes(row.threadId)) { row.batchId = null; released++ }
+    }
+    return released;
+  }
+
+  async renewLease(batchId: string) {
+    return [...this.rows.values()].filter(row => row.batchId === batchId).length;
   }
 
   /** The deferral window has passed. */
@@ -223,6 +247,8 @@ function harness(options: { domains?: readonly MemoryDomain[]; graphLatencyMs?: 
   const dropper = new RecordingDropper();
   const retryTimers = new ManualTimers();
   const prompts = new DomainPromptRegistry();
+  const writerLogs: string[] = [];
+  const writerLogger = { info: (line: unknown) => writerLogs.push(String(line)), warn: (line: unknown) => writerLogs.push(String(line)) };
   const sessions = new Map<MemoryDomain, DomainWriterSession>();
   let created = 0;
   let clock = 1_000;
@@ -232,7 +258,7 @@ function harness(options: { domains?: readonly MemoryDomain[]; graphLatencyMs?: 
     const session = new DomainWriterSession(domain, bootEpoch, usage, dropper, { contextWindowTokens: 100_000, resetRatio: 0.75 }, () => ++clock, silent);
     sessions.set(domain, session);
     return new DomainMemoryWriter(domain, session, prompts.promptFor(domain), ['exec'], inbox, material, bookmarks, graph,
-      new DomainWriterMaterialFormatter(), retryTimers, { maxMessagesPerRange: 50, backoffMs: 10, maxBackoffMs: 10 }, silent, () => writerTime,
+      new DomainWriterMaterialFormatter(), retryTimers, { maxMessagesPerRange: 50, backoffMs: 10, maxBackoffMs: 10 }, writerLogger, () => writerTime,
       // The engine switch lives in settings (Postgres); these specs are about draining, so it is simply on.
       { isEnabled: async() => true });
   }, silent, () => 1_000);
@@ -258,7 +284,7 @@ function harness(options: { domains?: readonly MemoryDomain[]; graphLatencyMs?: 
     /** Move the writers' clock past their retry backoff. */
     advance: (ms: number) => { writerTime += ms },
     advanceQueueTime: (ms: number) => { queueTime += ms },
-    repository, wakeTimers, inbox, material, bookmarks, graph, usage, dropper, retryTimers, runner, sessions, claims, claimBatches, prompts, settle,
+    repository, wakeTimers, inbox, material, bookmarks, graph, usage, dropper, retryTimers, runner, sessions, claims, claimBatches, prompts, writerLogs, settle,
     get created() { return created },
     domains: options.domains ?? MemoryDomainCatalog.ALL,
   };
@@ -457,6 +483,27 @@ describe('DomainMemoryWriter retry safety', () => {
     h.wakeTimers.flush();
     await h.settle();
     expect(h.graph.requests).toHaveLength(9);
+  });
+
+  it('hands a stopped mid-range thread back without logging writer_disabled', async() => {
+    // risk: shutdown is misclassified as a disabled writer and schedules an uncounted retry instead of releasing its claim
+    const h = harness();
+    await h.runner.start();
+    const writer = h.runner.writer('human')!;
+    h.material.addTurn('thread-stop-mid-range', ['synthetic fact stated', 'synthetic acknowledgement']);
+    const realRun = h.graph.run.bind(h.graph);
+    h.graph.run = async request => {
+      if (request.domain === 'human') writer.stop();
+      return realRun(request);
+    };
+    await h.inbox.notify('thread-stop-mid-range');
+    h.wakeTimers.flush();
+    await h.settle();
+
+    expect(h.repository.releasedThreads).toContainEqual({ batchId: expect.any(String), threadIds: ['thread-stop-mid-range'] });
+    expect(h.repository.returnedUncounted.some(item => item.threadIds.includes('thread-stop-mid-range'))).toBe(false);
+    expect(h.repository.rows.get('human|thread-stop-mid-range')?.batchId).toBeNull();
+    expect(h.writerLogs.some(line => line.includes('"event":"writer_disabled"') && line.includes('"domain":"human"'))).toBe(false);
   });
 });
 

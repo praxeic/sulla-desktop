@@ -26,6 +26,7 @@ import { MemoryWriterInboxService } from '../../../memory/writerInbox/MemoryWrit
 import { MemoryWriterInboxWakeHub } from '../../../memory/writerInbox/MemoryWriterInboxWakeHub';
 import { DomainMemoryWriteLedger } from '../../../memory/writers/DomainMemoryWriteLedger';
 import { DomainMemoryWriter } from '../../../memory/writers/DomainMemoryWriter';
+import type { DomainMemoryWriterOptions } from '../../../memory/writers/DomainMemoryWriter';
 import { DomainWriterMaterialFormatter } from '../../../memory/writers/DomainWriterMaterialFormatter';
 import { DomainWriterSession } from '../../../memory/writers/DomainWriterSession';
 
@@ -129,7 +130,10 @@ describe('memory writer inbox retry budget', { timeout: 60_000 }, () => {
     return rows[0] ?? null;
   }
 
-  function harness(backoff: { backoffMs: number; maxBackoffMs: number } = { backoffMs: 1, maxBackoffMs: 1 }) {
+  function harness(
+    backoff: { backoffMs: number; maxBackoffMs: number } = { backoffMs: 1, maxBackoffMs: 1 },
+    writerOptions: Partial<DomainMemoryWriterOptions> = {},
+  ) {
     let batch = 0;
     let clock = 1_000_000;
     const inbox = new MemoryWriterInboxService(repository, new MemoryWriterInboxWakeHub(new InertTimers(), Date.now, silent),
@@ -142,7 +146,7 @@ describe('memory writer inbox retry budget', { timeout: 60_000 }, () => {
     const writer = new DomainMemoryWriter(DOMAIN, session, 'synthetic prompt', ['exec'], inbox, material, bookmarks, graph,
       new DomainWriterMaterialFormatter(), new InertTimers(),
       // The no-material delay is long enough that one drain pass never re-claims the row it just postponed.
-      { noMaterialBackoffMs: 50, noMaterialMaxBackoffMs: 50, noMaterialMaxPostpones: 1_000, ...backoff }, silent, () => clock,
+      { noMaterialBackoffMs: 50, noMaterialMaxBackoffMs: 50, noMaterialMaxPostpones: 1_000, ...backoff, ...writerOptions }, silent, () => clock,
       { isEnabled: async() => true }, new DomainMemoryWriteLedger());
     writer.start();
 
@@ -414,6 +418,169 @@ describe('memory writer inbox retry budget', { timeout: 60_000 }, () => {
     await h.pass();
     expect(await row('unreached-sibling')).toBeNull();
     expect(h.bookmarks.values.get(`${ DOMAIN }|conv-unreached-sibling`)).toBe('1');
+  });
+
+  // risk: availability / data accuracy — one huge thread monopolizing the singleton writer or losing its unreviewed tail
+  // Story: A giant thread yields after a small deterministic range budget, a healthy sibling completes in the same batch,
+  //        and the yielded thread resumes without using failure or no-material budgets.
+  // Catches: unbounded reviewThread paging, yielding that blocks siblings, or returnUncounted being omitted/using postpone.
+  it('slices a giant thread fairly and resumes it without consuming attempts or postpone_count', async() => {
+    const h = harness({ backoffMs: 1, maxBackoffMs: 1 }, {
+      maxMessagesPerRange: 2, maxRangesPerThread: 2, moreWorkDelayMs: 5,
+    });
+    const returnUncountedSpy = vi.spyOn(h.inbox, 'returnUncounted');
+    let batchThreads: string[] = [];
+    const claimBatch = h.inbox.claimBatch.bind(h.inbox);
+    h.inbox.claimBatch = async domain => {
+      const batch = await claimBatch(domain);
+      if (batch) {
+        batchThreads = batch.threadIds;
+        batch.threads.sort((left, right) => Number(right.threadId === 'giant-thread') - Number(left.threadId === 'giant-thread'));
+      }
+
+      return batch;
+    };
+    h.material.conversations.set('giant-thread', [{ conversationId: 'conv-giant-thread', agentId: 'synthetic-agent' }]);
+    h.material.messages.set('conv-giant-thread', Array.from({ length: 5 }, (_, index) => ({
+      seq: String(index + 1), role: 'user', kind: null, content: `synthetic giant message ${ index + 1 }`, toolName: null, source: null,
+    })));
+    h.material.addTurn('healthy-thread', 'synthetic: healthy sibling');
+    await h.inbox.notify('giant-thread');
+    await h.inbox.notify('healthy-thread');
+
+    await h.pass();
+
+    const yielded = await row('giant-thread');
+    expect(yielded).not.toBeNull();
+    expect(yielded.claimed_batch_id).toBeNull();
+    expect(yielded.attempts).toBe(0);
+    expect(yielded.postpone_count).toBe(0);
+    expect(yielded.delayed).toBe(true);
+    expect(batchThreads.sort()).toEqual(['giant-thread', 'healthy-thread']);
+    expect(h.bookmarks.values.get(`${ DOMAIN }|conv-giant-thread`)).toBe('4');
+    expect(await row('healthy-thread')).toBeNull();
+    expect(h.bookmarks.values.get(`${ DOMAIN }|conv-healthy-thread`)).toBe('1');
+    expect(returnUncountedSpy).toHaveBeenCalledWith(expect.any(String), ['giant-thread'], 5);
+    expect(h.graph.requests.filter(request => request.userMessage.includes('source_thread_id: giant-thread'))).toHaveLength(2);
+    expect(h.graph.requests.some(request => request.userMessage.includes('source_thread_id: healthy-thread'))).toBe(true);
+    expect(h.writer.stats().failures).toBe(0);
+    expect(h.writer.stats().parked).toBe(0);
+
+    await h.pass();
+
+    expect(await row('giant-thread')).toBeNull();
+    expect(h.bookmarks.values.get(`${ DOMAIN }|conv-giant-thread`)).toBe('5');
+    expect(h.graph.requests.filter(request => request.userMessage.includes('source_thread_id: giant-thread'))).toHaveLength(3);
+    expect(h.writer.stats().failures).toBe(0);
+  });
+
+  // risk: data accuracy — a completed thread being needlessly returned and re-notified instead of acked
+  // Catches: a range-budget check that yields even when the final page is short and no conversation remains.
+  it('acks a thread whose final short page lands exactly on the range cap', async() => {
+    const h = harness({ backoffMs: 1, maxBackoffMs: 1 }, {
+      maxMessagesPerRange: 2, maxRangesPerThread: 2, moreWorkDelayMs: 5,
+    });
+    const returnUncountedSpy = vi.spyOn(h.inbox, 'returnUncounted');
+    h.material.conversations.set('exact-cap-thread', [{ conversationId: 'conv-exact-cap', agentId: 'synthetic-agent' }]);
+    h.material.messages.set('conv-exact-cap', Array.from({ length: 3 }, (_, index) => ({
+      seq: String(index + 1), role: 'user', kind: null, content: `synthetic final message ${ index + 1 }`, toolName: null, source: null,
+    })));
+    await h.inbox.notify('exact-cap-thread');
+
+    await h.pass();
+
+    expect(await row('exact-cap-thread')).toBeNull();
+    expect(h.bookmarks.values.get(`${ DOMAIN }|conv-exact-cap`)).toBe('3');
+    expect(h.graph.requests.filter(request => request.userMessage.includes('source_thread_id: exact-cap-thread'))).toHaveLength(2);
+    expect(returnUncountedSpy).not.toHaveBeenCalled();
+  });
+
+  // risk: data accuracy — a multi-conversation thread losing later conversation material at a slice boundary
+  // Catches: considering only remaining rows in the current conversation and forgetting later conversations.
+  it('yields when the cap lands on the last page of one conversation but another remains', async() => {
+    const h = harness({ backoffMs: 1, maxBackoffMs: 1 }, {
+      maxMessagesPerRange: 2, maxRangesPerThread: 1, moreWorkDelayMs: 5,
+    });
+    const returnUncountedSpy = vi.spyOn(h.inbox, 'returnUncounted');
+    h.material.conversations.set('multi-conversation-thread', [
+      { conversationId: 'conv-first', agentId: 'synthetic-agent' },
+      { conversationId: 'conv-second', agentId: 'synthetic-agent' },
+    ]);
+    h.material.messages.set('conv-first', [{
+      seq: '1', role: 'user', kind: null, content: 'synthetic first conversation', toolName: null, source: null,
+    }]);
+    h.material.messages.set('conv-second', [{
+      seq: '1', role: 'user', kind: null, content: 'synthetic second conversation', toolName: null, source: null,
+    }]);
+    await h.inbox.notify('multi-conversation-thread');
+
+    await h.pass();
+
+    expect((await row('multi-conversation-thread')).attempts).toBe(0);
+    expect((await row('multi-conversation-thread')).postpone_count).toBe(0);
+    expect(h.bookmarks.values.get(`${ DOMAIN }|conv-first`)).toBe('1');
+    expect(h.bookmarks.values.has(`${ DOMAIN }|conv-second`)).toBe(false);
+    expect(returnUncountedSpy).toHaveBeenCalledWith(expect.any(String), ['multi-conversation-thread'], 5);
+
+    await h.pass();
+
+    expect(await row('multi-conversation-thread')).toBeNull();
+    expect(h.bookmarks.values.get(`${ DOMAIN }|conv-second`)).toBe('1');
+    expect(h.graph.requests.filter(request => request.userMessage.includes('source_thread_id: multi-conversation-thread'))).toHaveLength(2);
+  });
+
+  // risk: availability — an active batch being stolen during a multi-range model review
+  // Catches: renewLease not being called after committed progress or the repository failing to refresh claimed_at.
+  it('renews the live batch lease after each committed range so reclaimStale cannot steal it', async() => {
+    const h = harness({ backoffMs: 1, maxBackoffMs: 1 }, {
+      maxMessagesPerRange: 2, maxRangesPerThread: 0,
+    });
+    h.material.conversations.set('lease-thread', [{ conversationId: 'conv-lease-thread', agentId: 'synthetic-agent' }]);
+    h.material.messages.set('conv-lease-thread', Array.from({ length: 4 }, (_, index) => ({
+      seq: String(index + 1), role: 'user', kind: null, content: `synthetic lease message ${ index + 1 }`, toolName: null, source: null,
+    })));
+    const originalRun = h.graph.run.bind(h.graph);
+    let runCount = 0;
+    let onSecondRunStarted!: () => void;
+    let releaseSecondRun!: () => void;
+    const secondRunStarted = new Promise<void>(resolve => { onSecondRunStarted = resolve });
+    const holdSecondRun = new Promise<void>(resolve => { releaseSecondRun = resolve });
+    const renewLeaseSpy = vi.spyOn(h.inbox, 'renewLease');
+    vi.spyOn(h.graph, 'run').mockImplementation(async request => {
+      runCount++;
+      if (runCount === 1) {
+        // Simulate a long first model range, then let its successful bookmark commit renew this old lease.
+        await db.query(`UPDATE memory_writer_inbox SET claimed_at = now() - interval '2 hours'
+          WHERE domain = $1 AND thread_id = 'lease-thread'`, [DOMAIN]);
+      }
+      if (runCount === 2) {
+        onSecondRunStarted();
+        await holdSecondRun;
+      }
+
+      return originalRun(request);
+    });
+    await h.inbox.notify('lease-thread');
+    h.writer.wake();
+    await secondRunStarted;
+
+    try {
+      expect(renewLeaseSpy).toHaveBeenCalledTimes(1);
+      const claim = await row('lease-thread');
+      expect(claim.claimed_batch_id).not.toBeNull();
+      const fresh = (await db.query<any>(`SELECT claimed_at > now() - interval '1 minute' AS fresh
+        FROM memory_writer_inbox WHERE domain = $1 AND thread_id = $2`, [DOMAIN, 'lease-thread'])).rows[0];
+      expect(fresh.fresh).toBe(true);
+      expect(await h.inbox.reclaimStale()).toBe(0);
+      expect((await row('lease-thread')).claimed_batch_id).not.toBeNull();
+    } finally {
+      releaseSecondRun();
+      await h.writer.idle();
+    }
+
+    expect(renewLeaseSpy).toHaveBeenCalledTimes(2);
+    expect(await row('lease-thread')).toBeNull();
+    expect(h.bookmarks.values.get(`${ DOMAIN }|conv-lease-thread`)).toBe('4');
   });
 
   describe('returnUncounted', () => {

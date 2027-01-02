@@ -98,6 +98,8 @@ export interface BaseThreadState {
     threadId:              string;
     // Correlation id of the current graph run; set by BackendGraphWebSocketService and spawn_agent.
     runId?:                string;
+    /** Current graph loop iteration; distinguishes multiple CLI usage events within one run. */
+    iterations?:            number;
     wsChannel:             string;
     /**
      * Stable agent identity set when the graph is created. Unlike wsChannel,

@@ -1437,6 +1437,50 @@ describe('CliAgentService usage attribution', () => {
     }));
   });
 
+  it.each([
+    { iterations: 1, expectedRunId: 'run-loop' },
+    { iterations: 2, expectedRunId: 'run-loop:iter:2' },
+  ])('keeps graph iteration $iterations in the CLI usage key', async({ iterations, expectedRunId }) => {
+    queueProcess([{ terminal: true, text: 'Iteration response.', usage: { input_tokens: 8, output_tokens: 2 } }]);
+    const threadState = { metadata: {
+      threadId: 'thread-loop', runId: 'run-loop', iterations, agentId: 'agent-loop',
+    } } as unknown as BaseThreadState;
+
+    await usageRecordingCli('antigravity').chatStream(
+      [{ role: 'user', content: 'Continue the graph.' }], { onToken: vi.fn() }, { state: threadState },
+    );
+
+    expect(mocks.recordCliUsage).toHaveBeenCalledTimes(1);
+    expect(mocks.recordCliUsage).toHaveBeenCalledWith('antigravity', expect.objectContaining({
+      thread_id: 'thread-loop',
+      run_id: expectedRunId,
+    }));
+  });
+
+  it('filters explicit __default__ sentinels from every thread-id source', async() => {
+    queueProcess([{ terminal: true, text: 'Fallback thread response.', usage: { input_tokens: 5, output_tokens: 1 } }]);
+    const threadState = { metadata: {
+      conversationId: '__default__', threadId: 'real-thread', runId: 'run-sentinel',
+    } } as unknown as BaseThreadState;
+
+    await usageRecordingCli('opencode').chatStream(
+      [{ role: 'user', content: 'Use the real thread.' }], { onToken: vi.fn() }, { state: threadState, conversationId: '__default__' },
+    );
+
+    expect(mocks.recordCliUsage).toHaveBeenCalledWith('opencode', expect.objectContaining({ thread_id: 'real-thread' }));
+  });
+
+  it('does not persist __default__ when it is the only thread id', async() => {
+    queueProcess([{ terminal: true, text: 'Stateless metadata response.', usage: { input_tokens: 2, output_tokens: 1 } }]);
+    const threadState = { metadata: { threadId: '__default__', runId: 'run-stateless' } } as unknown as BaseThreadState;
+
+    await usageRecordingCli('opencode').chatStream(
+      [{ role: 'user', content: 'Keep this stateless.' }], { onToken: vi.fn() }, { state: threadState },
+    );
+
+    expect(mocks.recordCliUsage).toHaveBeenCalledWith('opencode', expect.objectContaining({ thread_id: null }));
+  });
+
   it('keeps stateless __default__ runs unattributed instead of persisting the sentinel as a thread', async() => {
     queueProcess([{ terminal: true, text: 'Stateless response.', usage: { input_tokens: 3, output_tokens: 1 } }]);
 

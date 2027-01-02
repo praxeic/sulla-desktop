@@ -898,8 +898,13 @@ export class CliAgentService extends BaseLanguageModel {
           modelDecisionTask?: { jobId?: string; taskIndex?: number };
         }) | undefined;
         const task = metadata?.modelDecisionTask;
-        const threadId = options.conversationId ?? metadata?.conversationId ?? metadata?.threadId ?? null;
-        const runId = metadata?.runId ?? null;
+        const threadId = [options.conversationId, metadata?.conversationId, metadata?.threadId]
+          .find((value): value is string => typeof value === 'string' && !this.isStatelessConversation(value)) ?? null;
+        const rawRunId = typeof metadata?.runId === 'string' ? metadata.runId : null;
+        const iteration = typeof metadata?.iterations === 'number' && Number.isInteger(metadata.iterations) && metadata.iterations > 1
+          ? metadata.iterations
+          : null;
+        const runId = rawRunId ? (iteration ? `${ rawRunId }:iter:${ iteration }` : rawRunId) : null;
         recordEngineUsage(this.spec.id, usage, this.getModel(), Date.now() - started, {
           threadId: typeof threadId === 'string' ? threadId : null,
           cliSessionId: sessionId ?? existingSession ?? null,

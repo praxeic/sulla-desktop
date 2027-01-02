@@ -26,7 +26,7 @@ afterEach(async() => {
 
 // risk: attribution — a graph-backed CLI usage row must join its real turn fact, not show as unattributed.
 describe('CliAgent usage-to-turn linking', () => {
-  it('uses the graph run key on both ledgers and deduplicates a replay', async() => {
+  it('links the first graph iteration and stores later iterations without a dedupe collision', async() => {
     const db = new PGlite();
     databases.push(db);
     await db.exec(createAgentTranscriptTables);
@@ -73,19 +73,24 @@ describe('CliAgent usage-to-turn linking', () => {
     };
     expect(await usage.record('antigravity', record)).toBe(true);
     expect(await usage.record('antigravity', record)).toBe(false);
+    expect(await usage.record('antigravity', { ...record, run_id: 'run-1:iter:2' })).toBe(true);
 
-    const { rows: keysInDb } = await db.query<{ dedupe_key: string; turn_key: string }>(`
+    const { rows: keysInDb } = await db.query<{ dedupe_key: string; turn_key: string | null }>(`
       SELECT r.dedupe_key, f.turn_key
         FROM provider_usage_records r
-        JOIN agent_turn_facts f ON f.turn_key = r.dedupe_key
+        LEFT JOIN agent_turn_facts f ON f.turn_key = r.dedupe_key
+       ORDER BY r.dedupe_key
     `);
-    expect(keysInDb).toEqual([{ dedupe_key: 'graph:thread-1:run-1', turn_key: 'graph:thread-1:run-1' }]);
+    expect(keysInDb).toEqual([
+      { dedupe_key: 'graph:thread-1:run-1', turn_key: 'graph:thread-1:run-1' },
+      { dedupe_key: 'graph:thread-1:run-1:iter:2', turn_key: null },
+    ]);
 
     const insights = new TokenInsightsRepository(connection as never);
     await expect(insights.emptyTurnTokensByProvider(
       new Date('2027-01-02T00:00:00.000Z'), new Date(NOW.getTime() + 1_000),
     )).resolves.toEqual([
-      expect.objectContaining({ providerId: 'antigravity', records: 1, linkedRecords: 1, linkedTokens: 16, linkedUncachedInputTokens: 12 }),
+      expect.objectContaining({ providerId: 'antigravity', records: 2, linkedRecords: 1, linkedTokens: 16, linkedUncachedInputTokens: 12 }),
     ]);
   });
 });

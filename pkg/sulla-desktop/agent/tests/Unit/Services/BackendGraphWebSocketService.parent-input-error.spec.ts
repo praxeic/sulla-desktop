@@ -31,7 +31,7 @@ const CHANNEL = 'parent-input-test-channel';
 const TRIGGER = 'parent-input-test-trigger';
 const THREAD_ID = 'parent-input-error-thread';
 const PROVIDER_ERROR = 'Provider antigravity is not connected for the selected account';
-const entry = { jobId: 'child-job', taskIndex: 0, results: [{ label: 'worker', status: 'completed' as const, output: 'ready' }] };
+const entry = { jobId: 'child-job', taskIndex: 0, results: [{ label: 'worker', status: 'completed' as const, output: 'ready', threadId: 'child-thread' }] };
 
 async function turnFixture(execute: (state: any) => Promise<void>) {
   const { BackendGraphWebSocketService } = await import('../../../services/BackendGraphWebSocketService');

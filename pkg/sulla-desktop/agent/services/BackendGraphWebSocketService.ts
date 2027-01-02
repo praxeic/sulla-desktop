@@ -1137,7 +1137,7 @@ export class BackendGraphWebSocketService {
       && message.metadata.parentInputWait.some((wait: ParentInputWaitRecord) => wait.kind === kind && wait.inputId === inputId));
   }
 
-  /** Drop active parent-input copies on abort; their durable source is what must retry. */
+  /** Drop active parent-input copies on abort or pre-consumption error; their durable source is what must retry. */
   private releaseUnconsumedParentInputSteers(state: AgentGraphState): void {
     const released = new Set((state.messages as any[]).filter(message =>
       message?.metadata?.steerPending === true && Array.isArray(message?.metadata?.parentInputWait)));
@@ -5457,13 +5457,17 @@ export class BackendGraphWebSocketService {
       try {
         await (async() => {
           if (isCurrentRun()) {
+          // The provider never accepted these parent inputs; leave durable sources to retry/backoff.
+          const failedBeforeInputConsumption = turnOutcome === 'error' && !turnConsumedInput;
           let released = false;
           try {
             if (state && !loopGuardRejected) await awaitSteerAcknowledgements(state as any);
-            if (state && runAbort?.signal.aborted) this.releaseUnconsumedParentInputSteers(state);
+            if (state && (runAbort?.signal.aborted || failedBeforeInputConsumption)) {
+              this.releaseUnconsumedParentInputSteers(state);
+            }
             if (!turnConsumedInput) {
               completionConsumption.confirmAnswered(state?.messages ?? []);
-              if (!runAbort?.signal.aborted) {
+              if (!runAbort?.signal.aborted && !failedBeforeInputConsumption) {
                 const handedCompletions = (state?.messages ?? []).flatMap((message: any) =>
                   message?.metadata?.steerPending === true
                     && Array.isArray(message?.metadata?.parentInputWait)
@@ -5515,7 +5519,7 @@ export class BackendGraphWebSocketService {
             message?.metadata?.steerPending === true
               && Array.isArray(message?.metadata?.parentInputWait)
               && message.metadata.parentInputWait.some((wait: ParentInputWaitRecord) => wait.kind === 'agent_inbox'));
-          if (!loopGuardRejected && !parkedForQuotaWait && !inboxSteerPending && !runAbort?.explicitlyStopped) {
+          if (!failedBeforeInputConsumption && !loopGuardRejected && !parkedForQuotaWait && !inboxSteerPending && !runAbort?.explicitlyStopped) {
             const flushing = this.agentInbox?.flush({ channel: channelId, threadId, agentId })
               .catch(err => console.error('[BackendGraphWS] Failed to flush agent inbox:', err));
             // Flush can await a new dispatch for this thread, which itself
@@ -5585,10 +5589,10 @@ export class BackendGraphWebSocketService {
           // A steer that landed after the agent's last look at the transcript
           // would otherwise sit unread in an idle thread. Run it as a new turn.
           // Skipped when the run was stopped by the user — stop means stop.
-          let leftovers = !loopGuardRejected && !parkedForQuotaWait && state && !runAbort?.signal.aborted ? takePendingSteers(state as any) : [];
+          let leftovers = !failedBeforeInputConsumption && !loopGuardRejected && !parkedForQuotaWait && state && !runAbort?.signal.aborted ? takePendingSteers(state as any) : [];
           // Never re-dispatch input an earlier prompt already delivered.
           if (state) leftovers = DeliveredSteerLedger.freshLeftovers(state as any, leftovers).fresh;
-          let completions = !loopGuardRejected && !parkedForQuotaWait && !runAbort?.signal.aborted ? takeAgentCompletions(channelId, threadId) : [];
+          let completions = !failedBeforeInputConsumption && !loopGuardRejected && !parkedForQuotaWait && !runAbort?.signal.aborted ? takeAgentCompletions(channelId, threadId) : [];
           ({ leftovers, completions } = await this.filterConsumedFollowUpInputs(leftovers, completions));
           if (leftovers.length || completions.length) {
             const completionSteers = leftovers.filter(message => DeferredStallInput.read(message)
@@ -5634,7 +5638,7 @@ export class BackendGraphWebSocketService {
                 if (status === 'accepted' && continuationSend) this.markHumanSendDeliveredLive(channelId, threadId, continuationSend);
               })
               .catch(err => console.error('[BackendGraphWS] Failed to dispatch follow-up steer:', err));
-          } else if (!runAbort?.signal.aborted && !parkedForQuotaWait && (turnConsumedInput || metadata?.source !== 'orchestrator_job_message')) {
+          } else if (!failedBeforeInputConsumption && !runAbort?.signal.aborted && !parkedForQuotaWait && (turnConsumedInput || metadata?.source !== 'orchestrator_job_message')) {
           // An orchestrator message that arrived while this thread was busy
           // (wakeParkedAgent or dispatchToAgent's own busy-guard declined to
           // dispatch for it) is not a steer and would otherwise be stranded

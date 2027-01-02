@@ -1137,7 +1137,7 @@ export class BackendGraphWebSocketService {
       && message.metadata.parentInputWait.some((wait: ParentInputWaitRecord) => wait.kind === kind && wait.inputId === inputId));
   }
 
-  /** Drop active parent-input copies on abort; their durable source is what must retry. */
+  /** Drop active parent-input copies on abort or pre-consumption error; their durable source is what must retry. */
   private releaseUnconsumedParentInputSteers(state: AgentGraphState): void {
     const released = new Set((state.messages as any[]).filter(message =>
       message?.metadata?.steerPending === true && Array.isArray(message?.metadata?.parentInputWait)));

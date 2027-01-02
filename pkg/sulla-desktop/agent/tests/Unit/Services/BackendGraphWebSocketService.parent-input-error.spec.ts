@@ -119,7 +119,7 @@ describe('failed parent-input turns', () => {
     const parentInputWait = await waitForInput('completion', `completion:${completion.jobId}:${completion.taskIndex}`, threadId);
     const lateCompletionSteer = {
       id: 'late-completion-steer', role: 'user', content: 'worker finished', timestamp: Date.now(),
-      metadata: { source: 'sub_agent_completion', inputSource: 'system', completionEntries: [claimed], parentInputWait },
+      metadata: { source: 'sub_agent_completion', inputSource: 'system', completionEntries: [claimed], parentInputWait: [parentInputWait] },
     } as any;
     const handoff = vi.spyOn(CompletionConsumptionRecorder.prototype, 'handoff');
     const requeue = vi.spyOn(agentCompletionProvider.inbox, 'requeueAfterFailure');
@@ -134,8 +134,8 @@ describe('failed parent-input turns', () => {
     });
 
     expect(service.dispatchToAgent).not.toHaveBeenCalled();
-    expect(state.messages.some(message => message.metadata?.steerPending === true
-      && Array.isArray(message.metadata?.parentInputWait))).toBe(false);
+    expect(state.messages.some(message => message.metadata?.steerPending === true)).toBe(false);
+    expect(state.messages.some(message => message.id === lateCompletionSteer.id)).toBe(false);
     expect(handoff).not.toHaveBeenCalled();
     expect(requeue).toHaveBeenCalledWith(CHANNEL, threadId, claimed);
     expect(requeue.mock.results[0]?.value).toBe(CompletionRequeueBackoff.BASE_DELAY_MS);
@@ -152,7 +152,7 @@ describe('failed parent-input turns', () => {
     vi.spyOn(console, 'error').mockImplementation(() => undefined);
 
     await service.executeReadyTurn(CHANNEL, TRIGGER, 'peer status', threadId, undefined, 'test-agent', 'system', {
-      source: 'agent_inbox', inboxMessageIds: ['inbox-42'], parentInputWait,
+      source: 'agent_inbox', inboxMessageIds: ['inbox-42'], parentInputWait: [parentInputWait],
     });
 
     expect(service.dispatchToAgent).not.toHaveBeenCalled();
@@ -174,7 +174,7 @@ describe('failed parent-input turns', () => {
       vi.spyOn(console, 'error').mockImplementation(() => undefined);
 
       await service.executeReadyTurn(CHANNEL, TRIGGER, 'manager update', threadId, undefined, 'test-agent', 'system', {
-        source, jobMessageIds: ['job-message-7'], parentInputWait,
+        source, jobMessageIds: ['job-message-7'], parentInputWait: [parentInputWait],
       });
 
       expect(service.dispatchToAgent).not.toHaveBeenCalled();

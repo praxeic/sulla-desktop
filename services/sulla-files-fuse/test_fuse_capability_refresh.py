@@ -40,12 +40,14 @@ class CapabilityRefreshTests(unittest.TestCase):
             path = os.path.join(directory, "token")
             with open(path, "w") as token_file:
                 token_file.write("old-capability")
+            os.chmod(path, 0o600)
             api = adapter.FilesApi("http://files", path)
             api.http = Http()
 
             def refresh_token(_delay):
                 with open(path, "w") as token_file:
                     token_file.write("new-capability")
+                os.chmod(path, 0o600)
 
             with patch.object(adapter.time, "sleep", side_effect=refresh_token):
                 status, _, body = api._request("/v1/fuse/directory")

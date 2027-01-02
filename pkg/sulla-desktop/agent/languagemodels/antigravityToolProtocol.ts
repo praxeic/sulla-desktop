@@ -52,6 +52,34 @@ function mergeUsage(
   return merged;
 }
 
+function normalizeResolvedAcpModel(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed === 'antigravity' || trimmed === 'auto') return undefined;
+  const normalized = resolveAntigravityModelAndEffort(trimmed).modelId?.trim() || trimmed;
+  return normalized && normalized !== 'antigravity' && normalized !== 'auto' ? normalized : undefined;
+}
+
+/** Extracts the active Antigravity model from the ACP shapes used by agy. */
+export function extractResolvedAcpModel(result: unknown): string | undefined {
+  if (!result || typeof result !== 'object') return undefined;
+  const response = result as Record<string, unknown>;
+  if (Array.isArray(response.configOptions)) {
+    for (const option of response.configOptions) {
+      if (!option || typeof option !== 'object') continue;
+      const config = option as Record<string, unknown>;
+      if (config.id !== 'model') continue;
+      const model = normalizeResolvedAcpModel(config.currentValue);
+      if (model) return model;
+    }
+  }
+  const models = response.models;
+  if (models && typeof models === 'object' && !Array.isArray(models)) {
+    return normalizeResolvedAcpModel((models as Record<string, unknown>).currentModelId);
+  }
+  return undefined;
+}
+
 /** One ACP process and one Sulla MCP lease per turn. Loading a session never sends a prompt. */
 export function antigravityToolProtocol(
   { existingSession, mcpSession, model, effort, containerRuntime, allowNativeContainerTools }: CliAgentRunContext,
@@ -67,6 +95,7 @@ export function antigravityToolProtocol(
   if (requestedEffort) pendingConfig.push({ id: 11, configId: 'thought_level', value: requestedEffort });
   let activeConfig: { id: number; configId: 'model' | 'thought_level'; value: string } | null = null;
   let sessionId: string | undefined;
+  let resolvedModel: string | undefined;
   let prompting = false;
   let activePromptId = 3;
   let nextPromptId = 100;
@@ -99,14 +128,14 @@ export function antigravityToolProtocol(
     if (next && sessionId) {
       activeConfig = next;
       request(next.id, 'session/set_config_option', { sessionId, configId: next.configId, value: next.value });
-      return {};
+      return resolvedModel ? { model: resolvedModel } : {};
     }
     activeConfig = null;
     prompting = true;
     promptObservedProgress = false;
     activePromptId = 3;
     request(activePromptId, 'session/prompt', { sessionId, prompt: [{ type: 'text', text: prompt }] });
-    return { sessionId, activity: 'Antigravity is working…' };
+    return { sessionId, activity: 'Antigravity is working…', ...(resolvedModel ? { model: resolvedModel } : {}) };
   };
 
   return {
@@ -194,6 +223,7 @@ export function antigravityToolProtocol(
         return {};
       }
       if (message.id === 2) {
+        resolvedModel = extractResolvedAcpModel(message.result) ?? resolvedModel;
         sessionId = message.result?.sessionId;
         if (message.error || typeof sessionId !== 'string' || !sessionId) {
           const detail = typeof message.error?.message === 'string' && message.error.message.trim()
@@ -210,6 +240,9 @@ export function antigravityToolProtocol(
             : 'Invalid configuration option.';
           return fail(`Unsupported ${ activeConfig.configId } "${ activeConfig.value }": ${ detail }`);
         }
+        resolvedModel = extractResolvedAcpModel(message.result)
+          ?? (activeConfig.configId === 'model' ? normalizeResolvedAcpModel(activeConfig.value) : undefined)
+          ?? resolvedModel;
         return dispatchNextConfigOrPrompt();
       }
       if (prompting && message.id === activePromptId) {
@@ -233,6 +266,7 @@ export function antigravityToolProtocol(
             activity: 'Google Antigravity picked up your message',
             messageBoundary: true,
             ...(accumulatedUsage ? { usage: accumulatedUsage } : {}),
+            ...(resolvedModel ? { model: resolvedModel } : {}),
           };
         }
         if (message.error || stopReason !== 'end_turn') {
@@ -254,6 +288,7 @@ export function antigravityToolProtocol(
         return {
           terminal: true,
           usage: accumulatedUsage,
+          ...(resolvedModel ? { model: resolvedModel } : {}),
           ...(reportInitialModelRequest ? { modelRequestStarted: true } : {}),
         };
       }
@@ -262,6 +297,8 @@ export function antigravityToolProtocol(
       // the transcript, liveness callbacks and uncertain-outcome tracking.
       if (!prompting || message.method !== 'session/update' || message.params?.sessionId !== sessionId) return {};
       const update = message.params.update;
+      if (update?.configOptions !== undefined) resolvedModel = extractResolvedAcpModel(update) ?? resolvedModel;
+      const resolvedModelFields = resolvedModel ? { model: resolvedModel } : {};
       let firstProgressFields: Partial<CliAgentEventResult> = {};
       if (!promptObservedProgress && update && typeof update.sessionUpdate === 'string') {
         promptObservedProgress = true;
@@ -276,10 +313,10 @@ export function antigravityToolProtocol(
       }
       if (update?.sessionUpdate === 'agent_message_chunk' && update.content?.type === 'text') {
         if (update.content.text) cancelledSinceProgress = false;
-        return { ...firstProgressFields, text: update.content.text };
+        return { ...firstProgressFields, ...resolvedModelFields, text: update.content.text };
       }
-      if (update?.sessionUpdate !== 'tool_call' && update?.sessionUpdate !== 'tool_call_update') return firstProgressFields;
-      if (typeof update.toolCallId !== 'string') return firstProgressFields;
+      if (update?.sessionUpdate !== 'tool_call' && update?.sessionUpdate !== 'tool_call_update') return { ...firstProgressFields, ...resolvedModelFields };
+      if (typeof update.toolCallId !== 'string') return { ...firstProgressFields, ...resolvedModelFields };
       const toolUseId = update.toolCallId;
       const toolName = update.rawInput?.ToolName ?? update.name ?? update.title ?? 'tool';
       if (update.rawInput !== undefined) toolInputs.set(toolUseId, update.rawInput);
@@ -332,6 +369,7 @@ export function antigravityToolProtocol(
         : undefined;
       return {
         ...firstProgressFields,
+        ...resolvedModelFields,
         toolState: { toolUseId, toolName, status, ...(subagent ? { subagent } : {}) },
         toolEvent: status === 'started' ? undefined : {
           toolUseId,

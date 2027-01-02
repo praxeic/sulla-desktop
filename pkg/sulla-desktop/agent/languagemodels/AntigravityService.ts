@@ -38,15 +38,19 @@ function antigravityArgs({ existingSession, model, effort, mcpSession, container
 }
 
 function parseAntigravityEvent(event: any): CliAgentEventResult {
-  if (event?.event === 'init') return { sessionId: event.conversation_id, activity: 'Antigravity is working…' };
+  const rawModel = [event?.model, event?.result?.model].find(value => typeof value === 'string' && value.trim());
+  const model = typeof rawModel === 'string' ? resolveAntigravityModelAndEffort(rawModel).modelId : undefined;
+  const modelFields = model ? { model } : {};
+  if (event?.event === 'init') return { ...modelFields, sessionId: event.conversation_id, activity: 'Antigravity is working…' };
   if (event?.event === 'step_update') {
     const step = event.step_update;
-    if (step?.step_type === 'agent_response' && typeof step.text_delta === 'string') return { text: step.text_delta };
-    if (step?.step_type !== 'tool') return {};
+    if (step?.step_type === 'agent_response' && typeof step.text_delta === 'string') return { ...modelFields, text: step.text_delta };
+    if (step?.step_type !== 'tool') return modelFields;
     const toolName = typeof step.tool_name === 'string' ? step.tool_name : 'tool';
     const toolUseId = String(step.step_index ?? toolName);
     const completed = step.state === 'DONE';
     return {
+      ...modelFields,
       activity:  completed ? undefined : `Using ${ toolName }`,
       toolState: { toolUseId, toolName, status: completed ? 'completed' : 'started' },
       toolEvent: completed ? { toolUseId, toolName, resultChars: 0 } : undefined,
@@ -55,9 +59,10 @@ function parseAntigravityEvent(event: any): CliAgentEventResult {
   if (event?.event === 'result') {
     const result = event.result;
     if (result?.status !== 'SUCCESS') {
-      return { error: result?.error || `Antigravity ended with status ${ result?.status ?? 'unknown' }.` };
+      return { ...modelFields, error: result?.error || `Antigravity ended with status ${ result?.status ?? 'unknown' }.` };
     }
     return {
+      ...modelFields,
       terminal:  true,
       sessionId: result.conversation_id,
       finalText: result.response,
@@ -68,7 +73,7 @@ function parseAntigravityEvent(event: any): CliAgentEventResult {
       },
     };
   }
-  return {};
+  return modelFields;
 }
 
 /**

@@ -7,6 +7,7 @@ import type { PoolClient } from 'pg';
 
 import { WakeReasonClassifier } from '../../services/telemetry/WakeReasonClassifier';
 import type { WakeReason } from '../../services/telemetry/TelemetryTypes';
+import { UsageTurnKey } from '../../app/Services/ProviderUsage/UsageTurnKey';
 
 type Queryable = Pick<PoolClient, 'query'>;
 
@@ -41,6 +42,7 @@ interface TerminalRow {
   event_type: string;
   terminal_type: string | null;
   event_at: string;
+  run_id: string | null;
   job_id: string | null;
   task_index: number | null;
   agent_id: string | null;
@@ -97,7 +99,8 @@ export class EmptyTurnPolicy {
  *
  * The turn_key is the key the usage ledger shares:
  * `codex:<session>:<cumulative input>:<cumulative output>` and
- * `claude:<session>:<result uuid>` (with the ledger's fallbacks); graph turns use `graph:<thread>:<row sha>`.
+ * `claude:<session>:<result uuid>` (with the ledger's fallbacks); graph turns use
+ * `graph:<thread>:<run id>` when available and retain the row-hash fallback for legacy events.
  * Inserts are ON CONFLICT DO NOTHING, so replays and the backfill are idempotent.
  */
 export class AgentTurnFactsRepository {
@@ -106,6 +109,7 @@ export class AgentTurnFactsRepository {
   constructor(
     private readonly classifier: WakeReasonClassifier = new WakeReasonClassifier(),
     private readonly emptyTurns: EmptyTurnPolicy = new EmptyTurnPolicy(),
+    private readonly turnKeys: UsageTurnKey = new UsageTurnKey(),
   ) {}
 
   /** Cheap pre-check so batches without a turn end never query. */
@@ -282,7 +286,8 @@ export class AgentTurnFactsRepository {
       ORDER BY m.id DESC
       LIMIT 1
     `, [terminal.thread_id, bounds?.previous_id ?? '0', terminal.id]);
-    return this.buildFact(terminal, prompt ?? null, range.has_tool, range.replies ?? [], `graph:${ terminal.thread_id }:${ terminal.line_sha256 }`);
+    const turnKey = this.turnKeys.graph(terminal.thread_id, terminal.run_id) ?? `graph:${ terminal.thread_id }:${ terminal.line_sha256 }`;
+    return this.buildFact(terminal, prompt ?? null, range.has_tool, range.replies ?? [], turnKey);
   }
 
   private buildFact(
@@ -338,6 +343,7 @@ export class AgentTurnFactsRepository {
              t.event_type,
              ((t.raw_event -> 'event') ->> 'type') AS terminal_type,
              COALESCE(t.event_at, t.ingested_at)::text AS event_at,
+             NULLIF(t.raw_event ->> 'runId', '') AS run_id,
              COALESCE(t.job_id, NULLIF(t.raw_event ->> 'job_id', '')) AS job_id,
              COALESCE(t.task_index, CASE WHEN (t.raw_event ->> 'task_index') ~ '^[0-9]{1,9}$' THEN (t.raw_event ->> 'task_index')::integer END) AS task_index,
              COALESCE(t.agent_id, NULLIF(t.raw_event ->> 'agent_id', '')) AS agent_id,

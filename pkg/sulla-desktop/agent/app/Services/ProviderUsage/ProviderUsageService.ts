@@ -115,6 +115,9 @@ export class ProviderUsageService extends Service {
       return this.turnKeys.codex(record.cli_session_id, record.cumulative_input_tokens, record.cumulative_output_tokens);
     }
     if (providerId === 'claude-code') return this.turnKeys.claude(record.cli_session_id, record.result_uuid);
+    if (providerId === 'antigravity' || providerId === 'opencode' || providerId === 'cursor') {
+      return this.turnKeys.graph(record.thread_id, record.run_id);
+    }
     return null;
   }
 

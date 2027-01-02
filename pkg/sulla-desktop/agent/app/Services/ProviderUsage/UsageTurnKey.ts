@@ -10,6 +10,7 @@ import crypto from 'crypto';
  * - Codex:  `codex:<cli_session_id>:<cumulative input>:<cumulative output>` (the cumulative
  *   snapshot, before the per-turn delta is taken);
  * - Claude: `claude:<session_id>:<result uuid>`.
+ * - Graph-backed CLI providers: `graph:<thread_id>:<run_id>`.
  * Providers without a stable turn id get a unique key per recorded event.
  */
 export class UsageTurnKey {
@@ -25,6 +26,12 @@ export class UsageTurnKey {
     const session = this.clean(sessionId);
     const uuid = this.clean(resultUuid);
     return session && uuid ? `claude:${ session }:${ uuid }` : null;
+  }
+
+  graph(threadId: string | null | undefined, runId: string | null | undefined): string | null {
+    const thread = this.clean(threadId);
+    const run = this.clean(runId);
+    return thread && run ? `graph:${ thread }:${ run }` : null;
   }
 
   legacy(providerId: string, index: number, ts: string): string {

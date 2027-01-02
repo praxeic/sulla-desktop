@@ -552,7 +552,11 @@ export class Graph<TState = BaseThreadState> {
 
       if (this.recordAbort(error, convId, isReentry, abort, state)) throw error;
       if (convId) {
-        getConversationLogger().logGraphCompleted(convId, 'failed', { error: error?.message || String(error) });
+        const runId = typeof (state as any).metadata.runId === 'string' ? (state as any).metadata.runId : undefined;
+        getConversationLogger().logGraphCompleted(convId, 'failed', {
+          ...(runId ? { runId } : {}),
+          error: error?.message || String(error),
+        });
       }
       this.recordTurnTrace(state, 'turn_failed', 'failed', 'root_turn');
       // A failed turn is still a finished turn. Mark it complete and tell
@@ -603,6 +607,7 @@ export class Graph<TState = BaseThreadState> {
         : (state as any).metadata.stopReason === 'max_loops' ? 'max_loops' : 'completed';
       this.recordTurnTrace(state as TState, 'turn_completed', 'completed', 'root_turn', finalStatus === 'completed');
       convLogger.logGraphCompleted(convId, finalStatus, {
+        ...(typeof (state as any).metadata.runId === 'string' ? { runId: (state as any).metadata.runId } : {}),
         iterations:  (state as any).metadata.iterations,
         agentStatus: (state as any).metadata.agent?.status,
       });

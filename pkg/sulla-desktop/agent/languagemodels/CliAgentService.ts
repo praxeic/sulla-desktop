@@ -44,6 +44,8 @@ const MCP_SESSION_TTL_MS = 4 * 60 * 60_000 + 30 * 60_000;
 const STALL_TIMEOUT_MS = 15 * 60_000;
 
 export interface CliAgentEventResult {
+  /** Provider-resolved model used for the current turn, when exposed by the CLI. */
+  model?: string;
   /** Provider-specific evidence that a model step received the submitted prompt. */
   modelRequestStarted?: boolean;
   /** True when the provider begins a new response segment (for example after a live steer). */
@@ -583,6 +585,7 @@ export class CliAgentService extends BaseLanguageModel {
       let stdoutBuffer = '';
       let stderrBuffer = '';
       let text = '';
+      let resolvedModel: string | undefined;
       let pendingBoundaryBreak = false;
       let sessionId = existingSession;
       let usage: any = null;
@@ -720,6 +723,7 @@ export class CliAgentService extends BaseLanguageModel {
         let parsed: any;
         try { parsed = JSON.parse(trimmed) } catch { return }
         const event = protocol ? protocol.receive(parsed) : this.spec.parseEvent(parsed);
+        if (typeof event.model === 'string' && event.model.trim()) resolvedModel = event.model.trim();
         if (event.modelRequestStarted) {
           callbacks.onModelRequestStart?.();
           void preparedWorkerPrompt.acknowledge().catch(error =>
@@ -905,7 +909,8 @@ export class CliAgentService extends BaseLanguageModel {
           ? metadata.iterations
           : null;
         const runId = rawRunId ? (iteration ? `${ rawRunId }:iter:${ iteration }` : rawRunId) : null;
-        recordEngineUsage(this.spec.id, usage, this.getModel(), Date.now() - started, {
+        const effectiveModel = resolvedModel || this.getModel();
+        recordEngineUsage(this.spec.id, usage, effectiveModel, Date.now() - started, {
           threadId: typeof threadId === 'string' ? threadId : null,
           cliSessionId: sessionId ?? existingSession ?? null,
           runId,
@@ -921,7 +926,7 @@ export class CliAgentService extends BaseLanguageModel {
               recordThreadUsage({
                 provider:              'antigravity',
                 threadId:              String(usageThreadId),
-                model:                 this.getModel(),
+                model:                 effectiveModel,
                 sessionMode:           existingSession && !retryWithoutSession ? 'resume' : retryWithoutSession ? 'reseed' : 'new',
                 inputTokens:           numeric(usage, 'input_tokens', 'input') ?? null,
                 cachedInputTokens:     numeric(usage, 'cached_input_tokens', 'cached') ?? null,

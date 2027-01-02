@@ -21,7 +21,7 @@ import { ensureGuestCli } from '@pkg/backend/guestClis';
 
 import type { BaseThreadState } from '../../../nodes/Graph';
 
-const mocks = vi.hoisted(() => ({ spawn: vi.fn(), getSession: vi.fn(), setSession: vi.fn(), deleteSession: vi.fn(), registerSession: vi.fn(), acquireContainerSession: vi.fn(), revoke: vi.fn(), acknowledge: vi.fn(), recordCliUsage: vi.fn(), mcpRunning: false }));
+const mocks = vi.hoisted(() => ({ spawn: vi.fn(), getSession: vi.fn(), setSession: vi.fn(), deleteSession: vi.fn(), registerSession: vi.fn(), acquireContainerSession: vi.fn(), revoke: vi.fn(), acknowledge: vi.fn(), recordCliUsage: vi.fn(), recordAgentThreadTokenUsage: vi.fn(), mcpRunning: false }));
 
 vi.mock('@pkg/main/MCPServerHost', () => ({
   getMCPServerHost: () => ({
@@ -40,7 +40,13 @@ vi.mock('../../../languagemodels/providerSessionStore', () => ({
 vi.mock('../../../tools/agents/workerMessaging', () => ({
   prepareWorkerTurnPrompt: (_state: unknown, prompt: string) => Promise.resolve({ prompt, acknowledge: mocks.acknowledge }),
 }));
-vi.mock('../../../usage/providerUsage', () => ({ recordCliUsage: (...args: any[]) => mocks.recordCliUsage(...args), recordAgentThreadTokenUsage: () => Promise.resolve() }));
+vi.mock('../../../usage/providerUsage', () => ({
+  recordCliUsage: (...args: any[]) => mocks.recordCliUsage(...args),
+  recordAgentThreadTokenUsage: (...args: any[]) => {
+    mocks.recordAgentThreadTokenUsage(...args);
+    return Promise.resolve();
+  },
+}));
 vi.mock('../../../database/models/MeterableUsageModel', () => ({ MeterableUsageModel: { accrue: () => Promise.resolve() } }));
 vi.mock('../../../languagemodels/antigravityProfile', () => ({
   antigravityConversationKey: (threadId: string) => Promise.resolve(threadId),
@@ -88,6 +94,50 @@ function queueProcess(events: object[], exitCode = 0) {
   });
   mocks.spawn.mockReturnValueOnce(child);
   return input;
+}
+
+function queueAcpTurn({
+  sessionResult = { sessionId: 's1' },
+  configResult = { configOptions: [] },
+  streamUpdate = { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Done.' } },
+  terminalResult = { stopReason: 'end_turn', usage: { inputTokens: 30, outputTokens: 8 } },
+}: {
+  sessionResult?: Record<string, unknown>;
+  configResult?: Record<string, unknown>;
+  streamUpdate?: Record<string, unknown>;
+  terminalResult?: Record<string, unknown>;
+} = {}) {
+  mocks.mcpRunning = true;
+  mocks.getSession.mockResolvedValue(undefined);
+  mocks.registerSession.mockReturnValue({
+    id: 'test-lease', url: 'http://sulla.test/mcp', header: 'Bearer test-lease', revoke: mocks.revoke,
+  });
+
+  const child = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough() });
+  const requests: any[] = [];
+  const sessionId = typeof sessionResult.sessionId === 'string' ? sessionResult.sessionId : 's1';
+  const emit = (message: object) => child.stdout.write(`${ JSON.stringify(message) }\n`);
+  child.stdin.on('data', chunk => {
+    for (const line of chunk.toString().split('\n').filter(Boolean)) {
+      const request = JSON.parse(line);
+      requests.push(request);
+      queueMicrotask(() => {
+        if (request.method === 'initialize') {
+          emit({ id: request.id, result: { agentCapabilities: { mcpCapabilities: { http: true } } } });
+        } else if (request.method === 'session/new' || request.method === 'session/load') {
+          emit({ id: request.id, result: sessionResult });
+        } else if (request.method === 'session/set_config_option') {
+          emit({ id: request.id, result: configResult });
+        } else if (request.method === 'session/prompt') {
+          emit({ method: 'session/update', params: { sessionId, update: streamUpdate } });
+          emit({ id: request.id, result: terminalResult });
+        }
+      });
+    }
+  });
+  child.stdin.on('end', () => child.emit('close', 0));
+  mocks.spawn.mockReturnValueOnce(child);
+  return requests;
 }
 
 const cliAgentProviderIds = ['antigravity', 'opencode', 'cursor'] as const;
@@ -633,6 +683,97 @@ describe('Antigravity CLI turns', () => {
     expect(methods).toEqual(['initialize', 'session/new', 'session/set_config_option', 'session/set_config_option', 'session/prompt']);
     expect(requests[2].params).toEqual({ sessionId: 'worker-session-1', configId: 'model', value: 'gemini-4-neon' });
     expect(requests[3].params).toEqual({ sessionId: 'worker-session-1', configId: 'thought_level', value: 'xhigh' });
+  });
+
+  // risk: billing attribution — auto mode must record the ACP-selected model instead of the unpriced provider sentinel.
+  it('records the active ACP configOptions model for CLI and agent-thread usage', async() => {
+    queueAcpTurn({ sessionResult: { sessionId: 's1', configOptions: [{ id: 'model', currentValue: 'gemini-4-neon' }] } });
+
+    await desktopChatTurn(() => new AntigravityService().chatStream(
+      [{ role: 'user', content: 'Use the default model.' }], { onToken: vi.fn() }, { state },
+    ));
+
+    expect(mocks.recordCliUsage).toHaveBeenCalledWith('antigravity', expect.objectContaining({ model: 'gemini-4-neon' }));
+    expect(mocks.recordAgentThreadTokenUsage).toHaveBeenCalledWith(expect.objectContaining({
+      provider: 'antigravity', threadId: 'chat-1', model: 'gemini-4-neon',
+    }));
+  });
+
+  // risk: billing attribution — effort-suffixed ACP model ids must resolve to the priced base model.
+  it('normalizes models.currentModelId when session configOptions omit the model', async() => {
+    queueAcpTurn({ sessionResult: { sessionId: 's1', models: { currentModelId: 'gemini-4-hydrogen-high' } } });
+
+    await desktopChatTurn(() => new AntigravityService().chatStream(
+      [{ role: 'user', content: 'Use the default model.' }], { onToken: vi.fn() }, { state },
+    ));
+
+    expect(mocks.recordCliUsage).toHaveBeenCalledWith('antigravity', expect.objectContaining({ model: 'gemini-4-hydrogen' }));
+    expect(mocks.recordAgentThreadTokenUsage).toHaveBeenCalledWith(expect.objectContaining({ model: 'gemini-4-hydrogen' }));
+  });
+
+  // risk: billing attribution — explicit model config responses can report the provider's final active model, not the requested one.
+  it('uses a session/set_config_option model update over the session/new model', async() => {
+    const requests = queueAcpTurn({
+      sessionResult: { sessionId: 's1', configOptions: [{ id: 'model', currentValue: 'gemini-4-neon' }] },
+      configResult: { configOptions: [{ id: 'model', currentValue: 'gemini-4-hydrogen' }] },
+    });
+
+    await desktopChatTurn(() => new AntigravityService('gemini-4-neon').chatStream(
+      [{ role: 'user', content: 'Use this model.' }], { onToken: vi.fn() }, { state },
+    ));
+
+    expect(requests.some(request => request.method === 'session/set_config_option' && request.params.configId === 'model')).toBe(true);
+    expect(mocks.recordCliUsage).toHaveBeenCalledWith('antigravity', expect.objectContaining({ model: 'gemini-4-hydrogen' }));
+    expect(mocks.recordAgentThreadTokenUsage).toHaveBeenCalledWith(expect.objectContaining({ model: 'gemini-4-hydrogen' }));
+  });
+
+  // risk: billing attribution — in-turn session/update config changes must replace stale session model metadata.
+  it('uses a session/update configOptions model update over the session/new model', async() => {
+    queueAcpTurn({
+      sessionResult: { sessionId: 's1', configOptions: [{ id: 'model', currentValue: 'gemini-4-neon' }] },
+      streamUpdate: {
+        sessionUpdate: 'agent_message_chunk',
+        configOptions: [{ id: 'model', currentValue: 'gemini-4-hydrogen' }],
+        content: { type: 'text', text: 'Done.' },
+      },
+    });
+
+    await desktopChatTurn(() => new AntigravityService().chatStream(
+      [{ role: 'user', content: 'Use the default model.' }], { onToken: vi.fn() }, { state },
+    ));
+
+    expect(mocks.recordCliUsage).toHaveBeenCalledWith('antigravity', expect.objectContaining({ model: 'gemini-4-hydrogen' }));
+    expect(mocks.recordAgentThreadTokenUsage).toHaveBeenCalledWith(expect.objectContaining({ model: 'gemini-4-hydrogen' }));
+  });
+
+  // risk: billing attribution — sessions without ACP model metadata must preserve the existing provider-model fallback.
+  it('falls back to the configured provider model when ACP has no model metadata', async() => {
+    queueAcpTurn({ sessionResult: { sessionId: 's1' } });
+
+    await desktopChatTurn(() => new AntigravityService().chatStream(
+      [{ role: 'user', content: 'Use the default model.' }], { onToken: vi.fn() }, { state },
+    ));
+
+    expect(mocks.recordCliUsage).toHaveBeenCalledWith('antigravity', expect.objectContaining({ model: 'antigravity' }));
+    expect(mocks.recordAgentThreadTokenUsage).toHaveBeenCalledWith(expect.objectContaining({ model: 'antigravity' }));
+  });
+
+  // risk: billing attribution — stream-json results must also record normalized model ids when ACP is unavailable.
+  it('normalizes the model from non-ACP stream-json results', async() => {
+    queueProcess([{
+      event: 'result',
+      result: {
+        status: 'SUCCESS', conversation_id: 'agy-session', response: 'Done.', model: 'gemini-4-neon-medium',
+        usage: { input_tokens: 30, output_tokens: 8 },
+      },
+    }]);
+
+    await desktopChatTurn(() => new AntigravityService().chatStream(
+      [{ role: 'user', content: 'Use the default model.' }], { onToken: vi.fn() }, { state },
+    ));
+
+    expect(mocks.recordCliUsage).toHaveBeenCalledWith('antigravity', expect.objectContaining({ model: 'gemini-4-neon' }));
+    expect(mocks.recordAgentThreadTokenUsage).toHaveBeenCalledWith(expect.objectContaining({ model: 'gemini-4-neon' }));
   });
 
   it('steers live mid-turn over ACP via session/cancel + follow-up session/prompt on the same session', async() => {

@@ -68,8 +68,9 @@ export const DEFAULT_DOMAIN_MEMORY_WRITER_OPTIONS: Readonly<DomainMemoryWriterOp
  * - no_material: nothing readable at all yet (no source, or sources with no rows past a zero bookmark).
  * - not_material: a memory-writer thread, never reviewed by design.
  * - disabled: the writer enabled gate turned off mid-thread before completion.
+ * - stopped: the writer was stopped mid-thread and its claim must be handed back.
  */
-export type ThreadReviewKind = 'reviewed' | 'more_work' | 'caught_up' | 'no_material' | 'not_material' | 'disabled';
+export type ThreadReviewKind = 'reviewed' | 'more_work' | 'caught_up' | 'no_material' | 'not_material' | 'disabled' | 'stopped';
 
 export interface ThreadReviewOutcome {
   kind: ThreadReviewKind;
@@ -308,7 +309,9 @@ export class DomainMemoryWriter {
         }
         try {
           const review = await this.reviewThread(thread.threadId, batch.batchId);
-          if (review.kind === 'disabled') {
+          if (review.kind === 'stopped') {
+            handBack.push(thread.threadId);
+          } else if (review.kind === 'disabled') {
             disabledMidBatch = true;
             this.activeRun?.abort();
             disabledRemaining.push(thread.threadId);
@@ -436,12 +439,12 @@ export class DomainMemoryWriter {
     const conversations = await this.read(threadId, 'sources', () => this.material.conversationsForThread(threadId));
     const empty: Array<{ conversationId: string; source: string; bookmarkSeq: string }> = [];
     for (const [conversationIndex, conversation] of conversations.entries()) {
-      if (this.stopped) return { kind: 'disabled', ranges };
+      if (this.stopped) return { kind: 'stopped', ranges };
       for (;;) {
-        if (this.stopped) return { kind: 'disabled', ranges };
+        if (this.stopped) return { kind: 'stopped', ranges };
         const bookmarkSeq = await this.read(threadId, 'bookmark', () => this.bookmarks.lastReviewedSeq(this.domain, conversation.conversationId));
         const messages = await this.read(threadId, 'messages', () => this.material.messagesAfter(conversation.conversationId, bookmarkSeq, this.options.maxMessagesPerRange));
-        if (this.stopped) return { kind: 'disabled', ranges };
+        if (this.stopped) return { kind: 'stopped', ranges };
         if (!messages.length) {
           if (bookmarkSeq !== '0') reviewedEarlier = true;
           if (!ranges) empty.push({ conversationId: conversation.conversationId, source: conversation.source ?? 'conversation', bookmarkSeq });
@@ -456,12 +459,12 @@ export class DomainMemoryWriter {
         const toSeq = page[page.length - 1].seq;
 
         if (fitted.formatted !== null) {
-          if (this.stopped) return { kind: 'disabled', ranges };
+          if (this.stopped) return { kind: 'stopped', ranges };
           if (!(await this.gate.isEnabled())) {
             this.activeRun?.abort();
             return { kind: 'disabled', ranges };
           }
-          if (this.stopped) return { kind: 'disabled', ranges };
+          if (this.stopped) return { kind: 'stopped', ranges };
           const writeCursor = this.writes.cursor();
           const result = await this.runModel(fitted.formatted);
           if (!result.completed) throw new Error(`${ DomainMemoryWriter.OWN_ERROR_PREFIX } ${ this.domain } ended without a reply`);
@@ -484,7 +487,7 @@ export class DomainMemoryWriter {
             batchId, threadId, error: this.errorName(error),
           }));
         }
-        if (this.stopped) return { kind: 'disabled', ranges };
+        if (this.stopped) return { kind: 'stopped', ranges };
         // Only stop paging when every fetched row was consumed AND the fetch
         // itself returned fewer rows than maxMessagesPerRange. If fitPrefix
         // split a large range for byte safety, keep paging from the new bookmark.

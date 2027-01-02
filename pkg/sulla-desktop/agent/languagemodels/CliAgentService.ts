@@ -893,11 +893,13 @@ export class CliAgentService extends BaseLanguageModel {
           reject(new CliFaultError('protocol', `${ this.spec.name } returned no text. ${ stderrBuffer.trim().slice(-300) }${ safety }`, undefined, retrySafe, !safeToReplay()));
           return;
         }
-        const metadata = options.state?.metadata ?? {};
-        const task = ('modelDecisionTask' in metadata ? metadata.modelDecisionTask : undefined) as
-          { jobId?: string; taskIndex?: number } | undefined;
-        const threadId = options.conversationId ?? metadata.conversationId ?? metadata.threadId ?? null;
-        const runId = typeof metadata.runId === 'string' ? metadata.runId : null;
+        const metadata = options.state?.metadata as (BaseThreadState['metadata'] & {
+          conversationId?: string;
+          modelDecisionTask?: { jobId?: string; taskIndex?: number };
+        }) | undefined;
+        const task = metadata?.modelDecisionTask;
+        const threadId = options.conversationId ?? metadata?.conversationId ?? metadata?.threadId ?? null;
+        const runId = metadata?.runId ?? null;
         recordEngineUsage(this.spec.id, usage, this.getModel(), Date.now() - started, {
           threadId: typeof threadId === 'string' ? threadId : null,
           cliSessionId: sessionId ?? existingSession ?? null,

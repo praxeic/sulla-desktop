@@ -24,6 +24,8 @@ export interface UsageAttribution {
   task_index?: number | null;
   thread_id?: string | null;
   cli_session_id?: string | null;
+  /** Graph run identity shared with agent_turn_facts for graph-backed CLI turns. */
+  run_id?: string | null;
   /**
    * Stable per-turn identity shared by the live path and the transcript backfill
    * (see UsageTurnKey). Duplicate events carry the same key and are stored once.

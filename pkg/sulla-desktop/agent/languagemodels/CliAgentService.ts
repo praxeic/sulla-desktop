@@ -30,6 +30,7 @@ import { NativeSubagentTurnTracker } from './NativeSubagentTurnTracker';
 import { NativeSubagentActivity } from '../app/Services/NativeSubagentActivityRegistry';
 import { prepareWorkerTurnPrompt } from '../tools/agents/workerMessaging';
 import { isSystemSteer, onSteer, reofferPendingSteers, steerText } from '../utils/steerChannel';
+import { resolveAgentIdentity } from '../utils/agentIdentity';
 import * as providerUsage from '../usage/providerUsage';
 
 import type { BaseThreadState } from '@pkg/agent/nodes/Graph';
@@ -202,7 +203,22 @@ function numeric(source: any, ...keys: string[]): number | undefined {
   return undefined;
 }
 
-async function recordEngineUsage(providerId: string, usage: any, model: string, durationMs: number): Promise<void> {
+interface CliUsageAttribution {
+  threadId: string | null;
+  cliSessionId: string | null;
+  runId: string | null;
+  jobId: string | null;
+  taskIndex: number | null;
+  agentId: string | null;
+}
+
+async function recordEngineUsage(
+  providerId: string,
+  usage: any,
+  model: string,
+  durationMs: number,
+  attribution: CliUsageAttribution,
+): Promise<void> {
   if (!usage || typeof usage !== 'object') return;
   await providerUsage.recordCliUsage(providerId, {
     duration_ms:                 numeric(usage, 'duration_ms') ?? durationMs,
@@ -213,6 +229,12 @@ async function recordEngineUsage(providerId: string, usage: any, model: string, 
     cache_read_input_tokens:     numeric(usage, 'cache_read_input_tokens', 'cache_read'),
     cost_usd:                    numeric(usage, 'cost_usd', 'cost'),
     model,
+    thread_id:                   attribution.threadId,
+    cli_session_id:              attribution.cliSessionId,
+    run_id:                      attribution.runId,
+    job_id:                      attribution.jobId,
+    task_index:                  attribution.taskIndex,
+    agent_id:                    attribution.agentId,
   });
 }
 
@@ -871,7 +893,19 @@ export class CliAgentService extends BaseLanguageModel {
           reject(new CliFaultError('protocol', `${ this.spec.name } returned no text. ${ stderrBuffer.trim().slice(-300) }${ safety }`, undefined, retrySafe, !safeToReplay()));
           return;
         }
-        recordEngineUsage(this.spec.id, usage, this.getModel(), Date.now() - started).catch(() => {});
+        const metadata = options.state?.metadata ?? {};
+        const task = ('modelDecisionTask' in metadata ? metadata.modelDecisionTask : undefined) as
+          { jobId?: string; taskIndex?: number } | undefined;
+        const threadId = options.conversationId ?? metadata.conversationId ?? metadata.threadId ?? null;
+        const runId = typeof metadata.runId === 'string' ? metadata.runId : null;
+        recordEngineUsage(this.spec.id, usage, this.getModel(), Date.now() - started, {
+          threadId: typeof threadId === 'string' ? threadId : null,
+          cliSessionId: sessionId ?? existingSession ?? null,
+          runId,
+          jobId: task?.jobId ?? null,
+          taskIndex: task?.taskIndex ?? null,
+          agentId: resolveAgentIdentity(metadata) || null,
+        }).catch(() => {});
         const usageThreadId = options.state?.metadata?.threadId;
         if (this.spec.id === 'antigravity' && usage && usageThreadId) {
           try {

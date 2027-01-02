@@ -10,6 +10,7 @@ import { PassThrough } from 'node:stream';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { AntigravityQuotaNotice, AntigravityService } from '../../../languagemodels/AntigravityService';
+import { CliAgentService, type CliAgentSpec } from '../../../languagemodels/CliAgentService';
 import { QuotaExceeded } from '../../../languagemodels/failures';
 import { withProviderExecutionTransport, type ProviderExecutionTransport } from '../../../languagemodels/ProviderExecutionTransport';
 import { ProviderQuotaGateHolder } from '../../../languagemodels/quota';
@@ -20,7 +21,7 @@ import { ensureGuestCli } from '@pkg/backend/guestClis';
 
 import type { BaseThreadState } from '../../../nodes/Graph';
 
-const mocks = vi.hoisted(() => ({ spawn: vi.fn(), getSession: vi.fn(), setSession: vi.fn(), deleteSession: vi.fn(), registerSession: vi.fn(), acquireContainerSession: vi.fn(), revoke: vi.fn(), acknowledge: vi.fn(), mcpRunning: false }));
+const mocks = vi.hoisted(() => ({ spawn: vi.fn(), getSession: vi.fn(), setSession: vi.fn(), deleteSession: vi.fn(), registerSession: vi.fn(), acquireContainerSession: vi.fn(), revoke: vi.fn(), acknowledge: vi.fn(), recordCliUsage: vi.fn(), mcpRunning: false }));
 
 vi.mock('@pkg/main/MCPServerHost', () => ({
   getMCPServerHost: () => ({
@@ -39,7 +40,7 @@ vi.mock('../../../languagemodels/providerSessionStore', () => ({
 vi.mock('../../../tools/agents/workerMessaging', () => ({
   prepareWorkerTurnPrompt: (_state: unknown, prompt: string) => Promise.resolve({ prompt, acknowledge: mocks.acknowledge }),
 }));
-vi.mock('../../../usage/providerUsage', () => ({ recordCliUsage: () => Promise.resolve(), recordAgentThreadTokenUsage: () => Promise.resolve() }));
+vi.mock('../../../usage/providerUsage', () => ({ recordCliUsage: (...args: any[]) => mocks.recordCliUsage(...args), recordAgentThreadTokenUsage: () => Promise.resolve() }));
 vi.mock('../../../database/models/MeterableUsageModel', () => ({ MeterableUsageModel: { accrue: () => Promise.resolve() } }));
 vi.mock('../../../languagemodels/antigravityProfile', () => ({
   antigravityConversationKey: (threadId: string) => Promise.resolve(threadId),
@@ -87,6 +88,20 @@ function queueProcess(events: object[], exitCode = 0) {
   });
   mocks.spawn.mockReturnValueOnce(child);
   return input;
+}
+
+const cliAgentProviderIds = ['antigravity', 'opencode', 'cursor'] as const;
+
+function usageRecordingCli(providerId: CliAgentSpec['id']): CliAgentService {
+  return new CliAgentService({
+    id: providerId,
+    name: providerId,
+    autoModel: 'auto',
+    missingMessage: `${ providerId } CLI missing`,
+    contextWindow: 10_000,
+    buildArgs: () => ['fake-cli'],
+    parseEvent: event => event as any,
+  });
 }
 
 describe('Antigravity CLI turns', () => {
@@ -1368,5 +1383,75 @@ describe('Antigravity CLI turns', () => {
       desktopChatTurn(() => new AntigravityService().chatStream([{ role: 'user', content: 'Hi' }], { onToken: vi.fn() }, { state: apiState }))))
       .rejects.toThrow('requires an active Sulla Desktop chat or agent container');
     expect(spawn).not.toHaveBeenCalled();
+  });
+});
+
+describe('CliAgentService usage attribution', () => {
+  beforeEach(() => {
+    vi.resetAllMocks();
+    mocks.mcpRunning = false;
+    mocks.setSession.mockResolvedValue(undefined);
+    mocks.deleteSession.mockResolvedValue(undefined);
+    mocks.acknowledge.mockResolvedValue(undefined);
+  });
+
+  // risk: attribution — thread, session, agent and turn identity must survive provider event normalization.
+  it.each(cliAgentProviderIds)('records normal-thread attribution for %s', async(providerId) => {
+    queueProcess([{ terminal: true, text: 'Done.', sessionId: 'provider-session', usage: { input_tokens: 12, output_tokens: 4 } }]);
+    const threadState = { metadata: { threadId: 'state-thread', conversationId: 'metadata-thread', runId: 'run-normal', agentId: 'agent-normal' } } as unknown as BaseThreadState;
+
+    await usageRecordingCli(providerId).chatStream(
+      [{ role: 'user', content: 'Run the CLI.' }], { onToken: vi.fn() }, { state: threadState, conversationId: 'option-thread' },
+    );
+
+    expect(mocks.recordCliUsage).toHaveBeenCalledTimes(1);
+    expect(mocks.recordCliUsage).toHaveBeenCalledWith(providerId, expect.objectContaining({
+      thread_id: 'option-thread',
+      cli_session_id: 'provider-session',
+      run_id: 'run-normal',
+      job_id: null,
+      task_index: null,
+      agent_id: 'agent-normal',
+    }));
+  });
+
+  it.each(cliAgentProviderIds)('records delegated worker attribution for %s', async(providerId) => {
+    queueProcess([{ terminal: true, text: 'Finished task.', sessionId: 'worker-session', usage: { input_tokens: 20, output_tokens: 5 } }]);
+    const workerState = { metadata: {
+      threadId: 'worker-thread', runId: 'run-worker', wsChannel: 'worker-agent',
+      modelDecisionTask: { jobId: 'job-7', taskIndex: 2, threadId: 'worker-thread' },
+    } } as unknown as BaseThreadState;
+
+    await usageRecordingCli(providerId).chatStream(
+      [{ role: 'user', content: 'Complete the task.' }], { onToken: vi.fn() }, { state: workerState },
+    );
+
+    expect(mocks.recordCliUsage).toHaveBeenCalledTimes(1);
+    expect(mocks.recordCliUsage).toHaveBeenCalledWith(providerId, expect.objectContaining({
+      thread_id: 'worker-thread',
+      cli_session_id: 'worker-session',
+      run_id: 'run-worker',
+      job_id: 'job-7',
+      task_index: 2,
+      agent_id: 'worker-agent',
+    }));
+  });
+
+  it('keeps stateless __default__ runs unattributed instead of persisting the sentinel as a thread', async() => {
+    queueProcess([{ terminal: true, text: 'Stateless response.', usage: { input_tokens: 3, output_tokens: 1 } }]);
+
+    await usageRecordingCli('opencode').chatStream(
+      [{ role: 'user', content: 'Answer without a thread.' }], { onToken: vi.fn() },
+    );
+
+    expect(mocks.recordCliUsage).toHaveBeenCalledWith('opencode', expect.objectContaining({
+      thread_id: null,
+      cli_session_id: null,
+      run_id: null,
+      job_id: null,
+      task_index: null,
+      agent_id: null,
+    }));
+    expect(mocks.setSession).not.toHaveBeenCalled();
   });
 });
